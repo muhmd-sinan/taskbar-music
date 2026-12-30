@@ -7,12 +7,23 @@ mod taskbar;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use media::Command;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::CreateMutexW;
 
 const WIDGET_W: f32 = 300.0;
 const BTN: Vec2 = Vec2::new(28.0, 32.0);
 const ART: f32 = 36.0;
 
 fn main() -> eframe::Result<()> {
+    // Startup plus a manual launch must not give two widgets. The mutex lives
+    // until the process exits.
+    unsafe {
+        let _ = CreateMutexW(None, false, windows::core::w!("TaskbarMusicWidget"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)

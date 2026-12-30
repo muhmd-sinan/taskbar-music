@@ -35,14 +35,18 @@ Play a song. The widget appears at the left end of the taskbar.
 - **Drag** the title area to move it along the bar; its position is remembered (`%APPDATA%\taskbar_music\config.json`).
 - The play/pause icon reflects the current state and updates within ~0.5 s of a track change.
 
-## Autostart (optional)
+## Install
 
-Run it automatically at login via the Startup folder:
+Run `TaskbarMusicSetup.exe`. It installs for the current user (no administrator prompt) and, unless you untick the option, starts the widget when you sign in. Remove it from Settings > Apps.
 
-1. Press `Win+R`, type `shell:startup`, Enter.
-2. Create a shortcut in that folder pointing to `target\release\taskbar_music.exe`.
+To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
 
-Or with Task Scheduler: create a task "At log on" that starts the exe (tick *Run only when user is logged on*).
+```powershell
+cargo build --release
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\taskbar_music.iss
+```
+
+The installer lands at `dist\TaskbarMusicSetup.exe`.
 
 ## Notes / limits
 
