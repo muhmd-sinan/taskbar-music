@@ -77,6 +77,8 @@ struct App {
     last_art_gen: u64,
     last_frame: std::time::Instant,
     dragging: bool,
+    /// Fraction of the track under the pointer while the progress bar is held.
+    seek: Option<f32>,
 }
 
 impl App {
@@ -92,8 +94,68 @@ impl App {
             last_art_gen: 0,
             last_frame: std::time::Instant::now(),
             dragging: false,
+            seek: None,
         }
     }
+}
+
+impl App {
+    /// Seek bar with the time left on its right. Click or drag to seek.
+    fn progress_bar(&mut self, ui: &mut egui::Ui, row: Rect, elapsed: f64, duration: f64) {
+        let font = egui::FontId::proportional(11.5);
+        let color = Color32::from_gray(190);
+        // Reserve only what this track's longest label needs.
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(time_left(duration), font.clone(), color)
+            .size()
+            .x;
+        let track = Rect::from_min_max(
+            egui::pos2(row.left(), row.center().y - 1.5),
+            egui::pos2(row.right() - label_w - 8.0, row.center().y + 1.5),
+        );
+        // Taller than the drawn track so it is easy to hit.
+        let hit = ui.interact(
+            track.expand2(Vec2::new(0.0, 6.0)),
+            ui.id().with("seek"),
+            Sense::click_and_drag(),
+        );
+        if let Some(p) = hit.interact_pointer_pos() {
+            self.seek = Some(((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
+        }
+        let fraction = self.seek.unwrap_or((elapsed / duration) as f32);
+        let left = duration * (1.0 - fraction as f64);
+
+        if hit.clicked() || hit.drag_stopped() {
+            if let Some(f) = self.seek.take() {
+                let seconds = duration * f as f64;
+                let _ = self.tx.send(Command::Seek(seconds));
+                // Show the new spot at once instead of waiting for the poll.
+                let mut s = self.shared.lock().unwrap();
+                s.position = seconds;
+                s.sampled = Some(std::time::Instant::now());
+            }
+        }
+
+        let p = ui.painter();
+        p.rect_filled(track, 1.5, Color32::from_white_alpha(50));
+        let x = track.left() + track.width() * fraction;
+        let played = Rect::from_min_max(track.min, egui::pos2(x, track.bottom()));
+        p.rect_filled(played, 1.5, Color32::WHITE);
+        p.circle_filled(egui::pos2(x, track.center().y), 4.0, Color32::WHITE);
+        // Center on the digits themselves so they line up with the track.
+        let label = p.layout_no_wrap(time_left(left), font, color);
+        let pos = egui::pos2(
+            row.right() - label.size().x,
+            track.center().y - label.mesh_bounds.center().y,
+        );
+        p.galley(pos, label, color);
+    }
+}
+
+fn time_left(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    format!("-{}:{:02}", s / 60, s % 60)
 }
 
 impl eframe::App for App {
@@ -107,7 +169,7 @@ impl eframe::App for App {
         self.last_frame = now;
 
         // --- snapshot shared media state ---
-        let (has_session, title, artist, playing, new_art) = {
+        let (has_session, title, artist, playing, new_art, elapsed, duration) = {
             let s = self.shared.lock().unwrap();
             let new_art = if s.art_generation != self.last_art_gen {
                 self.last_art_gen = s.art_generation;
@@ -115,7 +177,15 @@ impl eframe::App for App {
             } else {
                 None
             };
-            (s.has_session, s.title.clone(), s.artist.clone(), s.playing, new_art)
+            (
+                s.has_session,
+                s.title.clone(),
+                s.artist.clone(),
+                s.playing,
+                new_art,
+                s.elapsed(),
+                s.duration,
+            )
         };
 
         if let Some(art) = new_art {
@@ -180,7 +250,10 @@ impl eframe::App for App {
                     Rect::from_min_size(egui::pos2(block.left(), top), Vec2::new(text_w, height))
                 };
                 let mid = block.center().y;
-                let title_row = if artist.is_empty() {
+                // Hovering the widget swaps the artist for the progress bar.
+                let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
+                let progress = duration > 0.0 && (hovered || self.seek.is_some());
+                let title_row = if artist.is_empty() && !progress {
                     row(mid - 9.0, 18.0)
                 } else {
                     row(mid - 17.0, 18.0)
@@ -193,14 +266,18 @@ impl eframe::App for App {
                     Color32::WHITE,
                     dt,
                 );
-                self.artist_line.paint(
-                    ui.painter(),
-                    row(mid + 1.0, 16.0),
-                    &artist,
-                    egui::FontId::proportional(12.0),
-                    Color32::from_gray(170),
-                    dt,
-                );
+                if progress {
+                    self.progress_bar(ui, row(mid + 1.0, 16.0), elapsed, duration);
+                } else {
+                    self.artist_line.paint(
+                        ui.painter(),
+                        row(mid + 1.0, 16.0),
+                        &artist,
+                        egui::FontId::proportional(12.0),
+                        Color32::from_gray(170),
+                        dt,
+                    );
+                }
                 ui.add_space(8.0);
 
                 if resp.drag_started() {
@@ -322,4 +399,13 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon) -> bool {
     }
 
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats_time_left() {
+        assert_eq!(super::time_left(133.4), "-2:13");
+        assert_eq!(super::time_left(-1.0), "-0:00");
+    }
 }

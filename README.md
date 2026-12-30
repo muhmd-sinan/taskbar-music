@@ -31,6 +31,7 @@ target\release\taskbar_music.exe
 
 Play a song. The widget appears at the left end of the taskbar.
 
+- **Hover** the widget to swap the artist for a progress bar with the time left. Click or drag the bar to seek.
 - **Drag** the title area to move it along the bar; its position is remembered (`%APPDATA%\taskbar_music\config.json`).
 - The play/pause icon reflects the current state and updates within ~0.5 s of a track change.
 

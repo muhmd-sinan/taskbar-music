@@ -1,6 +1,6 @@
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::Result;
 use windows::Media::Control::{
@@ -30,6 +30,21 @@ pub struct MediaState {
     /// Bumped whenever `art` changes so the UI knows to re-upload the texture.
     pub art_generation: u64,
     pub art: Option<Art>,
+    /// Seconds played when `sampled`, and track length (0 if unknown).
+    pub position: f64,
+    pub duration: f64,
+    pub sampled: Option<Instant>,
+}
+
+impl MediaState {
+    /// Seconds played as of now.
+    pub fn elapsed(&self) -> f64 {
+        let since = match self.sampled {
+            Some(t) if self.playing => t.elapsed().as_secs_f64(),
+            _ => 0.0,
+        };
+        (self.position + since).min(self.duration)
+    }
 }
 
 /// Playback commands sent from the UI thread to the poll thread (which owns
@@ -38,6 +53,8 @@ pub enum Command {
     Prev,
     PlayPause,
     Next,
+    /// Seconds from the start of the track.
+    Seek(f64),
 }
 
 pub type Shared = Arc<Mutex<MediaState>>;
@@ -157,6 +174,8 @@ fn poll_session(session: &Session, shared: &Shared, last_key: &mut String, gener
 
     let playing = is_playing(session);
 
+    let (position, duration) = timeline(session, playing).unwrap_or_default();
+
     let key = format!("{title}\u{1}{artist}");
     let changed = key != *last_key;
 
@@ -173,12 +192,36 @@ fn poll_session(session: &Session, shared: &Shared, last_key: &mut String, gener
     s.title = title;
     s.artist = artist;
     s.playing = playing;
+    s.position = position;
+    s.duration = duration;
+    s.sampled = Some(Instant::now());
     if changed {
         *generation += 1;
         s.art_generation = *generation;
         s.art = new_art;
     }
     *last_key = key;
+}
+
+/// Timeline values are in 100 ns ticks.
+const TICKS: f64 = 10_000_000.0;
+
+/// Position and length of the track in seconds. Players report the position only
+/// now and then, so while playing, add the time since their last report.
+fn timeline(session: &Session, playing: bool) -> Result<(f64, f64)> {
+    let t = session.GetTimelineProperties()?;
+    let start = t.StartTime()?.Duration;
+    let duration = ((t.EndTime()?.Duration - start) as f64 / TICKS).max(0.0);
+    let mut position = (t.Position()?.Duration - start) as f64 / TICKS;
+    let updated = t.LastUpdatedTime()?.UniversalTime; // ticks since 1601
+    if playing && updated > 0 {
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        position += (unix + 11_644_473_600.0 - updated as f64 / TICKS).max(0.0);
+    }
+    Ok((position.clamp(0.0, duration), duration))
 }
 
 fn fetch_art(session: &Session) -> Option<Art> {
@@ -215,6 +258,12 @@ fn exec(session: &Session, cmd: Command) -> Result<()> {
         }
         Command::Next => {
             session.TrySkipNextAsync()?.get()?;
+        }
+        Command::Seek(seconds) => {
+            let start = session.GetTimelineProperties()?.StartTime()?.Duration;
+            session
+                .TryChangePlaybackPositionAsync(start + (seconds * TICKS) as i64)?
+                .get()?;
         }
     }
     Ok(())
