@@ -1,17 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Persisted widget settings. Only the horizontal offset from the taskbar's
-/// left edge is remembered so the widget returns to where the user dragged it.
-#[derive(Serialize, Deserialize, Clone)]
+/// Persisted widget settings. `offset_x` is where the user dragged the widget,
+/// from the taskbar's left edge; `None` means it picks a free spot itself.
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Config {
-    pub offset_x: f32,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self { offset_x: 0.0 }
-    }
+    pub offset_x: Option<f32>,
 }
 
 fn dir() -> PathBuf {

@@ -1,5 +1,12 @@
+use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetAncestor, GetSystemMetrics, GetWindowRect, SetWindowPos, WindowFromPoint, GA_ROOT,
     HWND_TOPMOST, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -12,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct Taskbar {
     pub visible: bool,
     pub left: i32,
+    pub right: i32,
     pub top: i32,
     pub height: i32,
 }
@@ -33,10 +41,59 @@ pub fn query() -> Option<Taskbar> {
         Some(Taskbar {
             visible,
             left: r.left,
+            right: r.right,
             top: r.top,
             height,
         })
     }
+}
+
+/// (left, right) of every button on the taskbar, in physical pixels.
+pub type Buttons = Arc<Mutex<Vec<(i32, i32)>>>;
+
+/// Watches the taskbar's buttons on a worker thread: UI Automation calls cross
+/// into Explorer and are too slow for the UI loop.
+pub fn watch_buttons() -> Buttons {
+    let shared = Buttons::default();
+    let out = shared.clone();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(uia) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        loop {
+            // A failed or empty scan (Explorer restarting) keeps the last one.
+            if let Ok(found) = scan(&uia) {
+                if !found.is_empty() {
+                    *out.lock().unwrap() = found;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
+    shared
+}
+
+unsafe fn scan(uia: &IUIAutomation) -> windows::core::Result<Vec<(i32, i32)>> {
+    let bar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())?;
+    let all = uia
+        .ElementFromHandle(bar)?
+        .FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
+    let mut spans = Vec::new();
+    for i in 0..all.Length()? {
+        let element = all.GetElement(i)?;
+        // Panes span the whole bar; only buttons mark used space.
+        if element.CurrentControlType()? != UIA_ButtonControlTypeId {
+            continue;
+        }
+        let r = element.CurrentBoundingRectangle()?;
+        if r.right > r.left {
+            spans.push((r.left, r.right));
+        }
+    }
+    Ok(spans)
 }
 
 /// The taskbar is topmost too, so using it puts it above the widget, where it

@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, FontId, Painter, Rect};
 
 /// A single line of text that scrolls only when it is wider than its row.
+/// `paint` returns whether it is scrolling.
 #[derive(Default)]
 pub struct Marquee {
     time: f32,
@@ -20,7 +21,7 @@ impl Marquee {
         font: FontId,
         color: Color32,
         dt: f32,
-    ) {
+    ) -> bool {
         if text != self.last_text {
             self.time = 0.0;
             self.last_text = text.to_string();
@@ -32,7 +33,7 @@ impl Marquee {
 
         if galley.size().x <= row.width() {
             painter.galley(egui::pos2(row.left(), y), galley, color);
-            return;
+            return false;
         }
 
         let period = galley.size().x + GAP;
@@ -40,5 +41,6 @@ impl Marquee {
         let x = row.left() - (self.time - HOLD).max(0.0) * SPEED;
         painter.galley(egui::pos2(x, y), galley.clone(), color);
         painter.galley(egui::pos2(x + period, y), galley, color);
+        true
     }
 }

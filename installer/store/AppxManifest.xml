@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap7 desktop rescap">
+  <Identity Name="LocalPreview.Riff" Publisher="CN=Local Preview" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Riff</DisplayName>
+    <PublisherDisplayName>Local Preview</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Resources><Resource Language="en-us" /></Resources>
+  <Applications>
+    <Application Id="Riff" Executable="taskbar_music.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Riff" Description="Music controls for the Windows 11 taskbar"
+          BackgroundColor="transparent" Square44x44Logo="Assets\SmallTile.png" Square150x150Logo="Assets\MediumTile.png" />
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="taskbar_music.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="RiffStartup" Enabled="false" DisplayName="Riff" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <uap7:Capability Name="globalMediaControl" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

@@ -3,6 +3,7 @@
 mod config;
 mod marquee;
 mod media;
+mod placement;
 mod taskbar;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -11,6 +12,8 @@ use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
 use windows::Win32::System::Threading::CreateMutexW;
 
 const WIDGET_W: f32 = 300.0;
+/// Narrowest it may shrink to when the taskbar is crowded.
+const MIN_W: f32 = 220.0;
 const BTN: Vec2 = Vec2::new(28.0, 32.0);
 const ART: f32 = 36.0;
 
@@ -82,6 +85,7 @@ struct App {
     shared: media::Shared,
     tx: std::sync::mpsc::Sender<Command>,
     cfg: config::Config,
+    buttons: taskbar::Buttons,
     title_line: marquee::Marquee,
     artist_line: marquee::Marquee,
     texture: Option<egui::TextureHandle>,
@@ -90,6 +94,8 @@ struct App {
     dragging: bool,
     /// Fraction of the track under the pointer while the progress bar is held.
     seek: Option<f32>,
+    /// Window size and position last sent, and when.
+    sent: (Option<Vec2>, Option<Pos2>, std::time::Instant),
 }
 
 impl App {
@@ -99,6 +105,7 @@ impl App {
             shared,
             tx,
             cfg: config::load(),
+            buttons: taskbar::watch_buttons(),
             title_line: Default::default(),
             artist_line: Default::default(),
             texture: None,
@@ -106,6 +113,7 @@ impl App {
             last_frame: std::time::Instant::now(),
             dragging: false,
             seek: None,
+            sent: (None, None, std::time::Instant::now()),
         }
     }
 }
@@ -206,37 +214,61 @@ impl eframe::App for App {
 
         // --- taskbar tracking + show/hide ---
         let bar = taskbar::query();
-        let show = bar.map(|b| b.visible).unwrap_or(false) && has_session;
-
         // Viewport commands take egui points, the taskbar rect is in physical
         // pixels: divide by the display scale.
         let ppp = ctx.pixels_per_point();
-        if let Some(b) = bar {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                WIDGET_W,
-                b.height as f32 / ppp,
-            )));
-        }
+        // (left, width) in physical pixels. A dragged position wins over the
+        // automatic one; no free space at all means no widget.
+        let spot = bar.and_then(|b| {
+            let want = (WIDGET_W * ppp).round() as i32;
+            match self.cfg.offset_x {
+                Some(x) => Some((b.left + (x * ppp).round() as i32, want)),
+                None => placement::place(
+                    (b.left, b.right),
+                    &self.buttons.lock().unwrap(),
+                    want,
+                    (MIN_W * ppp).round() as i32,
+                ),
+            }
+        });
+        let show = bar.map(|b| b.visible).unwrap_or(false) && spot.is_some() && has_session;
 
         if show && !self.dragging {
             taskbar::keep_above(windows::core::w!("Taskbar Music"));
-            if let Some(b) = bar {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
-                    b.left as f32 / ppp + self.cfg.offset_x,
-                    b.top as f32 / ppp,
-                )));
+        }
+
+        let size = match (bar, spot) {
+            (Some(b), Some((_, width))) => {
+                Some(Vec2::new(width as f32 / ppp, b.height as f32 / ppp))
             }
-        } else if !show && !self.dragging {
+            _ => None,
+        };
+        let pos = match (bar, spot) {
+            _ if self.dragging => None,
+            (Some(b), Some((x, _))) if show => {
+                Some(Pos2::new(x as f32 / ppp, b.top as f32 / ppp))
+            }
             // Nothing to show: park off-screen. The window stays "visible" to
             // winit so update() keeps running and it can return instantly.
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
-                -10000.0, -10000.0,
-            )));
+            _ => Some(Pos2::new(-10000.0, -10000.0)),
+        };
+        // Every viewport command makes egui repaint at once, so sending them each
+        // frame spins a CPU core. Send on change, plus once a second in case
+        // Windows moved the window.
+        if (size, pos) != (self.sent.0, self.sent.1) || self.sent.2.elapsed().as_secs() >= 1 {
+            if let Some(size) = size {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+            if let Some(pos) = pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+            self.sent = (size, pos, now);
         }
 
         // --- UI ---
         let panel = egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 0.0));
 
+        let mut scrolling = false;
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             let h = ui.available_height();
             ui.horizontal_centered(|ui| {
@@ -269,7 +301,7 @@ impl eframe::App for App {
                 } else {
                     row(mid - 17.0, 18.0)
                 };
-                self.title_line.paint(
+                scrolling |= self.title_line.paint(
                     ui.painter(),
                     title_row,
                     &title,
@@ -280,7 +312,7 @@ impl eframe::App for App {
                 if progress {
                     self.progress_bar(ui, row(mid + 1.0, 16.0), elapsed, duration);
                 } else {
-                    self.artist_line.paint(
+                    scrolling |= self.artist_line.paint(
                         ui.painter(),
                         row(mid + 1.0, 16.0),
                         &artist,
@@ -291,6 +323,11 @@ impl eframe::App for App {
                 }
                 ui.add_space(8.0);
 
+                // Double-click hands placement back to automatic.
+                if resp.double_clicked() {
+                    self.cfg.offset_x = None;
+                    config::save(&self.cfg);
+                }
                 if resp.drag_started() {
                     self.dragging = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -302,7 +339,7 @@ impl eframe::App for App {
                         (bar, ctx.input(|i| i.viewport().outer_rect))
                     {
                         let ppp = ctx.pixels_per_point();
-                        self.cfg.offset_x = outer.left() - b.left as f32 / ppp;
+                        self.cfg.offset_x = Some(outer.left() - b.left as f32 / ppp);
                         config::save(&self.cfg);
                     }
                 }
@@ -319,8 +356,11 @@ impl eframe::App for App {
             });
         });
 
-        // keep polling + marquee animating
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        // 30 fps while text scrolls, otherwise 10 fps to follow media and taskbar.
+        // egui subtracts one predicted frame from the delay, so add it back.
+        let wait = if show && scrolling { 0.033 } else { 0.1 };
+        let frame = ctx.input(|i| i.predicted_dt);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait + frame));
     }
 }
 
