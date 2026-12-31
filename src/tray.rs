@@ -3,10 +3,18 @@
 //! for good.
 
 use crate::config::Config;
+use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, TranslateMessage, MSG};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMenuState, GetMessageW, MenuItemFromPoint,
+    SetWindowsHookExW, TranslateMessage, WindowFromPoint, HMENU, MF_BYPOSITION, MF_HILITE, MSG,
+    MSGF_MENU, WH_MSGFILTER, WM_KEYDOWN, WM_LBUTTONUP,
+};
 
 pub enum Action {
     Show {
@@ -17,12 +25,76 @@ pub enum Action {
     Exit,
 }
 
+/// What the menu hook needs; lives on the tray thread.
+struct Toggles {
+    menu: HMENU,
+    /// Cover, title, artist: the first items of the menu, in that order.
+    items: [CheckMenuItem; 3],
+    tx: Sender<Action>,
+}
+
+thread_local! {
+    static TOGGLES: RefCell<Option<Toggles>> = const { RefCell::new(None) };
+}
+
+impl Toggles {
+    fn flip(&self, index: usize) {
+        let item = &self.items[index];
+        item.set_checked(!item.is_checked());
+        let [cover, title, artist] = &self.items;
+        let _ = self.tx.send(Action::Show {
+            cover: cover.is_checked(),
+            title: title.is_checked(),
+            artist: artist.is_checked(),
+        });
+    }
+}
+
+/// Windows closes a menu as soon as an item is chosen. For the check items,
+/// swallow the choosing click or Enter and toggle here, so the menu stays open.
+unsafe extern "system" fn keep_open(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == MSGF_MENU as i32 {
+        let msg = &*(lparam.0 as *const MSG);
+        let enter = msg.message == WM_KEYDOWN && msg.wParam.0 == 0x0D;
+        let handled = TOGGLES.with_borrow(|t| {
+            let Some(t) = t else { return false };
+            let index = if msg.message == WM_LBUTTONUP {
+                usize::try_from(MenuItemFromPoint(HWND::default(), t.menu, msg.pt)).ok()
+            } else if enter {
+                (0..t.items.len()).find(|&i| {
+                    GetMenuState(t.menu, i as u32, MF_BYPOSITION) & MF_HILITE.0 != 0
+                })
+            } else {
+                None
+            };
+            let Some(index) = index.filter(|&i| i < t.items.len()) else {
+                return false;
+            };
+            t.flip(index);
+            // The open menu does not repaint its check mark by itself.
+            let window = if enter { msg.hwnd } else { WindowFromPoint(msg.pt) };
+            let _ = InvalidateRect(window, None, true);
+            true
+        });
+        if handled {
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
 /// Starts the tray thread; menu clicks arrive on the returned channel.
 pub fn spawn(cfg: &Config) -> Receiver<Action> {
     let (tx, rx) = channel();
     let cfg = cfg.clone();
     std::thread::spawn(move || {
-        let Some(tray) = Tray::new(&cfg) else { return };
+        let Some(tray) = Tray::new(&cfg, tx.clone()) else {
+            return;
+        };
+        unsafe {
+            let thread = GetCurrentThreadId();
+            let _ = SetWindowsHookExW(WH_MSGFILTER, Some(keep_open), None, thread);
+        }
         let mut msg = MSG::default();
         // 0 is WM_QUIT and -1 an error.
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -39,15 +111,12 @@ pub fn spawn(cfg: &Config) -> Receiver<Action> {
 struct Tray {
     /// Dropping it removes the icon.
     _icon: TrayIcon,
-    cover: CheckMenuItem,
-    title: CheckMenuItem,
-    artist: CheckMenuItem,
     weather: MenuItem,
     exit: MenuItem,
 }
 
 impl Tray {
-    fn new(cfg: &Config) -> Option<Self> {
+    fn new(cfg: &Config, tx: Sender<Action>) -> Option<Self> {
         let check = |text, on| CheckMenuItem::new(text, true, on, None);
         let cover = check("Show cover photo", cfg.show_cover);
         let title = check("Show song title", cfg.show_title);
@@ -64,6 +133,7 @@ impl Tray {
             &exit,
         ])
         .ok()?;
+        let handle = HMENU(menu.hpopupmenu() as _);
 
         let png = include_bytes!("../installer/store/Assets/SmallTile.targetsize-256.png");
         let image = image::load_from_memory(png)
@@ -77,12 +147,14 @@ impl Tray {
             .with_menu(Box::new(menu))
             .build()
             .ok()?;
+        TOGGLES.set(Some(Toggles {
+            menu: handle,
+            items: [cover, title, artist],
+            tx,
+        }));
 
         Some(Self {
             _icon: icon,
-            cover,
-            title,
-            artist,
             weather,
             exit,
         })
@@ -99,12 +171,6 @@ impl Tray {
                 let _ = std::process::Command::new("explorer")
                     .arg("ms-settings:taskbar")
                     .spawn();
-            } else {
-                let _ = tx.send(Action::Show {
-                    cover: self.cover.is_checked(),
-                    title: self.title.is_checked(),
-                    artist: self.artist.is_checked(),
-                });
             }
         }
     }
