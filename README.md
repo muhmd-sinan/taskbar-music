@@ -32,7 +32,8 @@ target\release\taskbar_music.exe
 Play a song. The widget appears in the leftmost free space on the taskbar.
 
 - **Hover** the widget to swap the artist for a progress bar with the time left. Click or drag the bar to seek.
-- **Drag** the title area to move it along the bar; its position is remembered (`%APPDATA%\taskbar_music\config.json`). Double-click the title to go back to automatic placement.
+- **Drag** the widget to move it along the bar; its position is remembered (`%APPDATA%\taskbar_music\config.json`). Double-click it to go back to automatic placement.
+- The **tray icon** menu turns the cover photo, song title and artist name on or off. Without the title only the cover and buttons remain; without the artist the progress bar is always shown. It also opens the Windows setting for the weather widget and exits the app.
 - The play/pause icon reflects the current state and updates within ~0.5 s of a track change.
 
 ## Install

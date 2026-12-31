@@ -5,6 +5,7 @@ mod marquee;
 mod media;
 mod placement;
 mod taskbar;
+mod tray;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use media::Command;
@@ -14,6 +15,10 @@ use windows::Win32::System::Threading::CreateMutexW;
 const WIDGET_W: f32 = 300.0;
 /// Narrowest it may shrink to when the taskbar is crowded.
 const MIN_W: f32 = 220.0;
+/// Side padding plus the three buttons.
+const BUTTONS_W: f32 = 104.0;
+/// Cover photo and the gap after it.
+const COVER_W: f32 = 46.0;
 const BTN: Vec2 = Vec2::new(28.0, 32.0);
 const ART: f32 = 36.0;
 
@@ -85,6 +90,7 @@ struct App {
     shared: media::Shared,
     tx: std::sync::mpsc::Sender<Command>,
     cfg: config::Config,
+    tray: std::sync::mpsc::Receiver<tray::Action>,
     buttons: taskbar::Buttons,
     title_line: marquee::Marquee,
     artist_line: marquee::Marquee,
@@ -101,10 +107,12 @@ struct App {
 impl App {
     fn new() -> Self {
         let (shared, tx) = media::spawn();
+        let cfg = config::load();
         Self {
             shared,
             tx,
-            cfg: config::load(),
+            tray: tray::spawn(&cfg),
+            cfg,
             buttons: taskbar::watch_buttons(),
             title_line: Default::default(),
             artist_line: Default::default(),
@@ -172,6 +180,17 @@ impl App {
     }
 }
 
+/// Preferred and minimum widget width for the parts that are shown.
+fn widths(cfg: &config::Config) -> (f32, f32) {
+    let cover = if cfg.show_cover { 0.0 } else { COVER_W };
+    if cfg.show_title {
+        (WIDGET_W - cover, MIN_W - cover)
+    } else {
+        let w = BUTTONS_W + COVER_W - cover;
+        (w, w)
+    }
+}
+
 fn time_left(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as u64;
     format!("-{}:{:02}", s / 60, s % 60)
@@ -186,6 +205,22 @@ impl eframe::App for App {
         let now = std::time::Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
         self.last_frame = now;
+
+        while let Ok(action) = self.tray.try_recv() {
+            match action {
+                tray::Action::Show {
+                    cover,
+                    title,
+                    artist,
+                } => {
+                    self.cfg.show_cover = cover;
+                    self.cfg.show_title = title;
+                    self.cfg.show_artist = artist;
+                    config::save(&self.cfg);
+                }
+                tray::Action::Exit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
 
         // --- snapshot shared media state ---
         let (has_session, title, artist, playing, new_art, elapsed, duration) = {
@@ -220,14 +255,15 @@ impl eframe::App for App {
         // (left, width) in physical pixels. A dragged position wins over the
         // automatic one; no free space at all means no widget.
         let spot = bar.and_then(|b| {
-            let want = (WIDGET_W * ppp).round() as i32;
+            let (want, min) = widths(&self.cfg);
+            let want = (want * ppp).round() as i32;
             match self.cfg.offset_x {
                 Some(x) => Some((b.left + (x * ppp).round() as i32, want)),
                 None => placement::place(
                     (b.left, b.right),
                     &self.buttons.lock().unwrap(),
                     want,
-                    (MIN_W * ppp).round() as i32,
+                    (min * ppp).round() as i32,
                 ),
             }
         });
@@ -271,77 +307,91 @@ impl eframe::App for App {
         let mut scrolling = false;
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             let h = ui.available_height();
+            // The whole widget is the drag handle. Registered first, so the
+            // buttons and progress bar on top of it take their own clicks.
+            let resp = ui.interact(
+                ui.max_rect(),
+                ui.id().with("drag"),
+                Sense::click_and_drag(),
+            );
+            // Double-click hands placement back to automatic.
+            if resp.double_clicked() {
+                self.cfg.offset_x = None;
+                config::save(&self.cfg);
+            }
+            if resp.drag_started() {
+                self.dragging = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if self.dragging && !resp.dragged() && ctx.input(|i| i.pointer.any_released()) {
+                // Drag finished: store new offset vs. taskbar left.
+                self.dragging = false;
+                if let (Some(b), Some(outer)) = (bar, ctx.input(|i| i.viewport().outer_rect)) {
+                    let ppp = ctx.pixels_per_point();
+                    self.cfg.offset_x = Some(outer.left() - b.left as f32 / ppp);
+                    config::save(&self.cfg);
+                }
+            }
+
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
-                let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART), Sense::hover());
-                if let Some(tex) = &self.texture {
-                    egui::Image::from_texture(tex)
-                        .rounding(6.0)
-                        .paint_at(ui, art_rect);
-                } else {
-                    ui.painter()
-                        .rect_filled(art_rect, 6.0, Color32::from_white_alpha(24));
+                if self.cfg.show_cover {
+                    let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(ART), Sense::hover());
+                    if let Some(tex) = &self.texture {
+                        egui::Image::from_texture(tex)
+                            .rounding(6.0)
+                            .paint_at(ui, art_rect);
+                    } else {
+                        ui.painter()
+                            .rect_filled(art_rect, 6.0, Color32::from_white_alpha(24));
+                    }
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
 
-                // title over artist; the block is also the drag handle
-                let text_w = (ui.available_width() - BTN.x * 3.0 - 12.0).max(40.0);
-                let (block, resp) =
-                    ui.allocate_exact_size(Vec2::new(text_w, h), Sense::click_and_drag());
-                let row = |top: f32, height: f32| {
-                    Rect::from_min_size(egui::pos2(block.left(), top), Vec2::new(text_w, height))
-                };
-                let mid = block.center().y;
-                // Hovering the widget swaps the artist for the progress bar.
-                let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
-                let progress = duration > 0.0 && (hovered || self.seek.is_some());
-                let title_row = if artist.is_empty() && !progress {
-                    row(mid - 9.0, 18.0)
-                } else {
-                    row(mid - 17.0, 18.0)
-                };
-                scrolling |= self.title_line.paint(
-                    ui.painter(),
-                    title_row,
-                    &title,
-                    egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
-                    Color32::WHITE,
-                    dt,
-                );
-                if progress {
-                    self.progress_bar(ui, row(mid + 1.0, 16.0), elapsed, duration);
-                } else {
-                    scrolling |= self.artist_line.paint(
+                // title over artist
+                if self.cfg.show_title {
+                    let text_w = (ui.available_width() - BTN.x * 3.0 - 12.0).max(40.0);
+                    let (block, _) = ui.allocate_exact_size(Vec2::new(text_w, h), Sense::hover());
+                    let row = |top: f32, height: f32| {
+                        Rect::from_min_size(
+                            egui::pos2(block.left(), top),
+                            Vec2::new(text_w, height),
+                        )
+                    };
+                    let mid = block.center().y;
+                    // Hovering the widget swaps the artist for the progress bar;
+                    // with the artist turned off the bar is always there.
+                    let hovered = ctx.input(|i| i.pointer.hover_pos().is_some());
+                    let progress = duration > 0.0
+                        && (!self.cfg.show_artist || hovered || self.seek.is_some());
+                    let second_row = progress || (self.cfg.show_artist && !artist.is_empty());
+                    let title_row = if second_row {
+                        row(mid - 17.0, 18.0)
+                    } else {
+                        row(mid - 9.0, 18.0)
+                    };
+                    scrolling |= self.title_line.paint(
                         ui.painter(),
-                        row(mid + 1.0, 16.0),
-                        &artist,
-                        egui::FontId::proportional(12.0),
-                        Color32::from_gray(170),
+                        title_row,
+                        &title,
+                        egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
+                        Color32::WHITE,
                         dt,
                     );
-                }
-                ui.add_space(8.0);
-
-                // Double-click hands placement back to automatic.
-                if resp.double_clicked() {
-                    self.cfg.offset_x = None;
-                    config::save(&self.cfg);
-                }
-                if resp.drag_started() {
-                    self.dragging = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if self.dragging && !resp.dragged() && ctx.input(|i| i.pointer.any_released()) {
-                    // Drag finished: store new offset vs. taskbar left.
-                    self.dragging = false;
-                    if let (Some(b), Some(outer)) =
-                        (bar, ctx.input(|i| i.viewport().outer_rect))
-                    {
-                        let ppp = ctx.pixels_per_point();
-                        self.cfg.offset_x = Some(outer.left() - b.left as f32 / ppp);
-                        config::save(&self.cfg);
+                    if progress {
+                        self.progress_bar(ui, row(mid + 1.0, 16.0), elapsed, duration);
+                    } else if self.cfg.show_artist {
+                        scrolling |= self.artist_line.paint(
+                            ui.painter(),
+                            row(mid + 1.0, 16.0),
+                            &artist,
+                            egui::FontId::proportional(12.0),
+                            Color32::from_gray(170),
+                            dt,
+                        );
                     }
+                    ui.add_space(8.0);
                 }
 
                 if icon_button(ui, Icon::Prev) {
@@ -454,6 +504,22 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn width_follows_shown_parts() {
+        let mut cfg = super::config::Config::default();
+        assert_eq!(super::widths(&cfg), (300.0, 220.0));
+        cfg.show_title = false;
+        assert_eq!(super::widths(&cfg), (150.0, 150.0));
+        cfg.show_cover = false;
+        assert_eq!(super::widths(&cfg), (104.0, 104.0));
+    }
+
+    #[test]
+    fn old_config_shows_everything() {
+        let cfg: super::config::Config = serde_json::from_str(r#"{"offset_x":5.0}"#).unwrap();
+        assert!(cfg.show_cover && cfg.show_title && cfg.show_artist);
+    }
+
     #[test]
     fn formats_time_left() {
         assert_eq!(super::time_left(133.4), "-2:13");
